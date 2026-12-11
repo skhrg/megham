@@ -15,9 +15,13 @@ But the following was also used for reference:
 (all hail the JHU math and CS departments for making me download PDFs of these so long ago)
 """
 
+import warnings
+
 import numpy as np
 from numpy.typing import NDArray
 from scipy.linalg import expm
+
+warnings.warn("Conformal mapping code not yet fully functional!", stacklevel=2)
 
 
 def conformal_metric(n: int) -> NDArray:
