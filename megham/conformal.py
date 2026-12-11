@@ -161,7 +161,7 @@ def conformal_generators(n: int) -> list[NDArray[np.floating]]:
         K = np.zeros((n + 2, n + 2))
         K[i, n + 1] = 1
         K[n, i] = -1
-        generators += K
+        generators += [K]
 
     return generators
 
@@ -427,7 +427,7 @@ def get_conformal(
     npoint, ndim = src.shape
     if np.sum(msk) < ndim * (ndim - 1) / 2:
         raise ValueError("Not enough finite points to compute transformation")
-    if ndim < 3:
+    if ndim < 2:
         raise ValueError("Need at least 2 spatial dimensions to compute transform")
 
     basis = conformal_basis(ndim)
