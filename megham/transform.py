@@ -67,6 +67,7 @@ def get_shift(
 def get_rigid(
     src: NDArray[np.floating],
     dst: NDArray[np.floating],
+    weights: Optional[NDArray[np.floating]] = None,
     center_dst: bool = True,
     **kwargs,
 ) -> tuple[NDArray[np.floating], NDArray[np.floating]]:
@@ -83,9 +84,12 @@ def get_rigid(
         A (npoints, ndim) array of source points.
     dst : NDArray[np.floating]
         A (npoints, ndim) array of destination points.
+    weights : Optional[NDArray[np.floating]], default: None
+        (npoints,) array of weights to use.
+        If provided, a weighted rigid transformation is computed.
     center_dst : bool, default: True
-        If True, dst will be recentered at the origin before computing transformation.
-        This is done with get_shift, but weights will not be used if provided.
+        If True, dst will be recentered at the origin before computing
+        the transformation.
     **kwargs
         Arguments to pass to get_shift.
 
@@ -95,42 +99,73 @@ def get_rigid(
         The (ndim, ndim) rotation matrix.
     shift : NDArray[np.floating]
         The (ndim,) shift to apply after transformation.
-        If point are in col basis will be returned as a column vector.
 
     Raises
     ------
     ValueError
         If the input point clouds have different shapes.
         If the input point clouds don't have enough points.
+        If weights have an invalid shape or values.
     """
     if src.shape != dst.shape:
         raise ValueError("Input point clouds should have the same shape")
 
-    msk = np.isfinite(src).all(axis=1) * np.isfinite(dst).all(axis=1)
+    msk = np.isfinite(src).all(axis=1) & np.isfinite(dst).all(axis=1)
     ndim = src.shape[1]
-    if np.sum(msk) < ndim * (ndim - 1) / 2:
+
+    if np.sum(msk) < ndim:
         raise ValueError("Not enough finite points to compute transformation")
 
-    _dst = dst[msk].copy()
-    if center_dst:
-        _kwargs = kwargs.copy()
-        _kwargs.update({"weights": None})
-        _dst += get_shift(_dst, np.zeros(1), **_kwargs)
     _src = src[msk].copy()
-    _src += get_shift(_src, _dst, **kwargs)
+    _dst = dst[msk].copy()
 
-    M = _src.T @ (_dst)
+    if weights is not None:
+        weights = np.asarray(weights, dtype=float)
+
+        if weights.shape != (len(src),):
+            raise ValueError("weights should have shape (npoints,)")
+
+        weights = weights[msk]
+
+        if (
+            not np.all(np.isfinite(weights))
+            or np.any(weights < 0)
+            or np.sum(weights > 0) < ndim
+        ):
+            raise ValueError("Invalid weights")
+
+        weights = weights / np.sum(weights)
+
+        src_mean = np.sum(weights[:, None] * _src, axis=0)
+        dst_mean = np.sum(weights[:, None] * _dst, axis=0)
+
+        _src -= src_mean
+        _dst -= dst_mean
+
+        M = _src.T @ (weights[:, None] * _dst)
+
+    else:
+        if center_dst:
+            _kwargs = kwargs.copy()
+            _kwargs.update({"weights": None})
+            _dst += get_shift(_dst, np.zeros(1), **_kwargs)
+
+        _src += get_shift(_src, _dst, **kwargs)
+
+        M = _src.T @ _dst
+
     u, _, vh = la.svd(M)
-    v = vh.T
-    uT = u.T
 
     corr = np.eye(ndim)
-    corr[-1, -1] = la.det((v) @ (uT))
-    rot = v @ corr @ uT
-    rot = rot.T
+    corr[-1, -1] = la.det(u @ vh)
 
-    transformed = src[msk] @ rot
-    shift = get_shift(transformed, dst[msk], **kwargs)
+    rot = u @ corr @ vh
+
+    if weights is not None:
+        shift = dst_mean - src_mean @ rot
+    else:
+        transformed = src[msk] @ rot
+        shift = get_shift(transformed, dst[msk], **kwargs)
 
     return rot, shift
 
