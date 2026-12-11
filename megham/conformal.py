@@ -383,8 +383,7 @@ def conformal_jacobian(
     Returns
     -------
     J : NDArray[np.floating]
-     `(ndim*npoint, nbasis)` array
-     of the Jacobian.
+        `(ndim*npoint, nbasis)` array of the Jacobian.
     """
 
     X = embed_points(x)

@@ -603,7 +603,7 @@ def get_common_mode(
     transforms : list[NDArray[np.floating]]
         The transforms (affine or rotation matrix) to calculate the commom mode for.
         Each should have shape (ndim, ndim).
-    shift : NDArray[np.floating]
+    shifts : NDArray[np.floating]
         The shifts to calculate the commom mode for.
         Each should have shape (ndim,)
     reference : int, default: -2
