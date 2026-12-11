@@ -8,6 +8,8 @@ import numpy as np
 import scipy.linalg as la
 import scipy.spatial.distance as dist
 from numpy.typing import NDArray
+from scipy.optimize import linear_sum_assignment
+from scipy.special import logsumexp
 
 from ..transform import apply_transform
 from ..utils import estimate_var
@@ -40,52 +42,54 @@ def compute_P(
     w: float,
 ) -> NDArray[np.floating]:
     """
-    Compute matrix of probabilities of matches between points in source and target.
+    Compute the probability matrix between two point clouds.
 
     Parameters
     ----------
     source : NDArray[np.floating]
-        The set of source points to be mapped onto the target points.
-        Nominally when you run this it will be the source points transformed to line up with target.
-        Should have shape (nsrcpoints, ndim).
+        A (nsrcpoints, ndim) array of transformed source points.
     target : NDArray[np.floating]
-        The set of target points to be mapped onto.
-        Should have shape (ntrgpoints, ndim).
+        A (ntrgpoints, ndim) array of target points.
     var : NDArray[np.floating]
-        The variance of the gaussian mixture model.
-        Should have shape (ndim,).
-    w : float, default: 0.0
-        The weight of the uniform distrubution.
+        A (ndim,) array of positive variances.
+    w : float
+        Weight of the uniform outlier distribution, in [0, 1).
 
     Returns
     -------
     P : NDArray[np.floating]
-        Probability matrix of matches between the source and target points.
-        P[i,j] is the probability that source[i] corresponds to target[j].
-        Has shape (nsrcpoints, ntrgpoints).
+        A (nsrcpoints, ntrgpoints) probability matrix.
+        Columns sum to at most one when w > 0.
     """
-    # TODO: implement fast gaussian transform
-    nsrcpoints, ndim = source.shape
-    ntrgpoints = len(target)
+    nsrc, ndim = source.shape
+    ntrg = len(target)
+    if nsrc == 0 or ntrg == 0:
+        raise ValueError("Point clouds cannot be empty")
+    if not 0 <= w < 1:
+        raise ValueError("w must be in [0, 1)")
+    var = np.asarray(var, dtype=float)
+    if var.shape != (ndim,) or not np.all(np.isfinite(var)) or np.any(var <= 0):
+        raise ValueError("var must contain one positive finite value per dimension")
 
-    uni = (
-        (w / (1 - w))
-        * (nsrcpoints / ntrgpoints)
-        * np.sqrt(((2 * np.pi) ** ndim) * np.prod(var))
+    sq_dist = dist.cdist(
+        source / np.sqrt(var),
+        target / np.sqrt(var),
+        metric="sqeuclidean",
     )
-    gaussians = np.ones((nsrcpoints, ntrgpoints))
-    for dim in range(ndim):
-        sq_diff = dist.cdist(
-            np.atleast_2d(source[:, dim]).T,
-            np.atleast_2d(target[:, dim]).T,
-            metric="sqeuclidean",
+    log_gaussians = -0.5 * sq_dist
+    if w > 0:
+        log_uniform = (
+            np.log(w / (1 - w))
+            + np.log(nsrc / ntrg)
+            + 0.5 * (ndim * np.log(2 * np.pi) + np.sum(np.log(var)))
         )
-        gaussians *= np.exp(-0.5 * sq_diff / var[dim])
-    norm_fac = np.clip(np.sum(gaussians, axis=0), epsilon, None)
-
-    P = gaussians / (norm_fac + uni)
-
-    return P
+        log_norm = logsumexp(
+            np.vstack((log_gaussians, np.full((1, ntrg), log_uniform))),
+            axis=0,
+        )
+    else:
+        log_norm = logsumexp(log_gaussians, axis=0)
+    return np.exp(log_gaussians - log_norm)
 
 
 def solve_transform(
@@ -102,86 +106,85 @@ def solve_transform(
     Parameters
     ----------
     source : NDArray[np.floating]
-        The set of source points to be mapped onto the target points.
-        Should have shape (nsrcpoints, ndim).
+        A (nsrcpoints, ndim) array of source points.
     target : NDArray[np.floating]
-        The set of target points to be mapped onto.
-        Should have shape (ntrgpoints, ndim).
+        A (ntrgpoints, ndim) array of target points.
     P : NDArray[np.floating]
-        Probability matrix of matches between the source and target points.
+        A (nsrcpoints, ntrgpoints) correspondence probability matrix.
     dim_groups : Sequence[NDArray[np.int_]]
-        Which dimensions should be transformed together.
-    cur_var : float
-        The current mixture model variance.
+        Groups of dimensions to transform together.
+    cur_var : NDArray[np.floating]
+        A (ndim,) array of current variances. Each transformed group
+        is assumed to have a common variance.
     method : str, default: 'affine'
-        The type of transformation to compute.
-        Acceptable values are: affine, rigid.
-        If any other value is passed then transform will be the identity.
+        Transformation type: 'affine' or 'rigid'.
 
     Returns
     -------
     transform : NDArray[np.floating]
-        Transformation between source and target.
+        Transformation matrix for dst = src@transform + shift.
     shift : NDArray[np.floating]
-        Shift to be applied after the affine transformation.
+        Shift applied after the transformation.
     var : NDArray[np.floating]
-        Current variance of the mixture model.
+        Updated variances.
     err : float
-        Current value of the error function.
+        Expected negative log likelihood, up to constant terms.
     """
     ndim = source.shape[1]
-    N_P = np.sum(P)
-    PT1 = np.diag(np.sum(P, axis=0))
-    P1 = np.diag(np.sum(P, axis=1))
+    if method not in ("rigid", "affine"):
+        raise ValueError(f"Invalid method: {method}")
+    if (
+        P.shape != (len(source), len(target))
+        or not np.all(np.isfinite(P))
+        or np.any(P < 0)
+    ):
+        raise ValueError("Invalid probability matrix")
+    N_P = float(np.sum(P))
+    if N_P < epsilon:
+        raise ValueError("Insufficient correspondence probability mass")
 
-    mu_src = np.sum(P.T @ source, axis=0) / N_P
-    mu_trg = np.sum(P @ target, axis=0) / N_P
-
+    p_src = np.sum(P, axis=1)
+    p_trg = np.sum(P, axis=0)
+    mu_src = (p_src @ source) / N_P
+    mu_trg = (p_trg @ target) / N_P
     src_hat = source - mu_src
     trg_hat = target - mu_trg
 
     transform = np.eye(ndim)
     shift = np.zeros(ndim)
     new_var = cur_var.copy()
-    err = 0
+    err = 0.0
+
     for dim_group in dim_groups:
-        mu_s = mu_src[dim_group]
-        mu_t = mu_trg[dim_group]
         src = src_hat[:, dim_group]
         trg = trg_hat[:, dim_group]
-
+        mu_s = mu_src[dim_group]
+        mu_t = mu_trg[dim_group]
         all_mul = trg.T @ P.T @ src
-        src_mul = src.T @ P1 @ src
+        src_mul = src.T @ (p_src[:, None] * src)
 
         if method == "affine":
-            tfm = np.linalg.solve(src_mul.T, all_mul.T)
-        elif method == "rigid":
-            U, _, V = la.svd(all_mul, full_matrices=True)
-            corr = np.eye(len(dim_group))
-            corr[-1, -1] = la.det((V) @ (U))
-            tfm = U @ corr @ V
+            tfm = la.lstsq(src_mul, all_mul.T, check_finite=False)[0]
         else:
-            tfm = np.eye(ndim)
+            U, _, Vh = la.svd(all_mul, full_matrices=False)
+            corr = np.eye(len(dim_group))
+            corr[-1, -1] = la.det(U @ Vh)
+            tfm = Vh.T @ corr @ U.T
 
-        sft = mu_t.T - tfm.T @ mu_s.T
-
-        transform[dim_group[:, np.newaxis], dim_group] = tfm
+        sft = mu_t - mu_s @ tfm
+        transform[np.ix_(dim_group, dim_group)] = tfm
         shift[dim_group] = sft
 
-        trc_trf_mul = np.trace(tfm @ src_mul @ tfm)
-        trc_trg_mul = np.trace(trg.T @ PT1 @ trg)
-        trc_all = np.trace(all_mul @ tfm)
-
-        var = (trc_trg_mul - trc_all) / (N_P * len(dim_group))
-        if var <= 0:
-            var = cur_var[dim_group] / 2
-        new_var[dim_group] = var
-
-        err += (trc_trg_mul - 2 * trc_all + trc_trf_mul) / (
-            2 * cur_var[dim_group][0]
-        ) + 0.5 * N_P * len(dim_group) * np.log(cur_var[dim_group][0])
-
-    return transform, shift, new_var, err
+        trc_src = np.trace(tfm.T @ src_mul @ tfm)
+        trc_trg = np.sum(p_trg * np.sum(trg**2, axis=1))
+        trc_cross = np.trace(all_mul @ tfm)
+        residual = max(float(trc_trg - 2 * trc_cross + trc_src), 0.0)
+        group_var = float(cur_var[dim_group][0])
+        new_var[dim_group] = residual / (N_P * len(dim_group))
+        err += residual / (2 * group_var) + 0.5 * N_P * len(dim_group) * np.log(
+            group_var
+        )
+    return transform, shift, new_var, float(err)
 
 
 def joint_cpd(
@@ -193,6 +196,7 @@ def joint_cpd(
     max_iters: int = 500,
     callback: Callback = dummy_callback,
     method: str = "affine",
+    min_var: float = 0.25,
 ) -> tuple[
     NDArray[np.floating],
     NDArray[np.floating],
@@ -200,118 +204,95 @@ def joint_cpd(
     NDArray[np.floating],
 ]:
     """
-    Compute the joint CPD.
+    Compute joint CPD.
 
-    This is an extension of the base CPD algorithm that allows you to fit for
-    transforms that treat groups of dimensions seperately but use a jointly computed
-    probability matrix and variance.
-    This is useful in cases where you have information about a set of points that is correlated
-    but in a different basis so you want to avoid degrees of freedom that mix the disprate baseis.
-    For example if you have a set of points where you have both spatial information as well as some
-    non-spatial scalar associated with each point (ie: frequency) you can use this to compute a
-    registration that considers these jointly but transforms them seperately to avoid a scenario
-    where you have a rotation between a spatial and a non-spatial dimension.
+    This allows groups of dimensions to be transformed separately while
+    using a jointly computed correspondence probability matrix.
 
     Parameters
     ----------
     source : NDArray[np.floating]
-        The set of source points to be mapped onto the target points.
-        Should have shape (nsrcpoints, ndim).
+        A (nsrcpoints, ndim) array of source points.
     target : NDArray[np.floating]
-        The set of target points to be mapped onto.
-        Should have shape (ntrgpoints, ndim).
-    dim_groups : Optional[Sequence[Sequence[int] | NDArray[np.int_]]], default: None
-        Which dimensions should be transformed together.
-        Each element in this sequence should be a sequence of array of ints that correspond to the
-        columns of source and target that are transformed together.
-        Any columns that are not included here will not be transformed but will still be used when
-        computing the probability and variance.
-        None of the elements in this sequence can have overlap.
-        If set to None all the dimensions will be transformed together.
+        A (ntrgpoints, ndim) array of target points.
+    dim_groups : Optional[Sequence[Sequence[int] | NDArray[np.int_]]]
+        Groups of dimensions to transform together. If None all dimensions
+        are transformed together.
     w : float, default: 0.0
-        The weight of the uniform distrubution.
-        Set higher to reduce sensitivity to noise and outliers at the expense
-        of potentially worse performance.
-        Should be in the range [0, 1), if not it will snap to one of the bounds.
-    eps : float, default: 1e-10
-        The convergence criteria.
-        When the change in the objective function is less than or equal to this we stop.
+        Uniform outlier weight, in [0, 1).
+    eps : float, default: 1e-3
+        Convergence tolerance for transformation and variance changes.
     max_iters : int, default: 500
-        The maximum number of iterations to run for.
-    callback: Callback, default: dummy_callback
-        Function that runs once per iteration, can be used to visualize the match process.
-        See the Callback Protocol for details on the expected signature.
+        Maximum number of iterations.
+    callback : Callback, default: dummy_callback
+        Function called once per iteration.
     method : str, default: 'affine'
-        The type of transformation to compute.
-        Acceptable values are: affine, rigid.
-        If any other value is passed then transform will be the identity.
+        Transformation type: 'affine' or 'rigid'.
+    min_var : float, default: 0.25
+        Minimum variance per dimension.
 
     Returns
     -------
     transform : NDArray[np.floating]
-        The transform transformation that takes source to target.
-        Apply using megham.transform.apply_transform.
-        Has shape (ndim, ndim).
+        Transformation matrix.
     shift : NDArray[np.floating]
-        The transformation that takes source to target after transform is applied.
-        Apply using megham.transform.apply_transform.
-        Has shape (ndim,).
+        Shift applied after the transformation.
     transformed : NDArray[np.floating]
-        Source transformed to align with target.
-        Has shape (nsrcpoints, ndim).
+        Source points transformed using the final transformation.
     P : NDArray[np.floating]
-        Probability matrix of matches between the source and target points.
-        P[i,j] is the probability that source[i] corresponds to target[j].
-        Has shape (nsrcpoints, ntrgpoints).
-
-    Raises
-    ------
-    ValueError
-        If source and target don't share ndim.
-        If dim_groups has repeated dimensions or invalid dimensions.
+        Final correspondence probability matrix.
     """
+    source = np.asarray(source, dtype=float)
+    target = np.asarray(target, dtype=float)
+    if source.ndim != 2 or target.ndim != 2 or source.shape[1] != target.shape[1]:
+        raise ValueError("Source and target must be 2D arrays with the same ndim")
+    if (
+        not len(source)
+        or not len(target)
+        or not np.isfinite(source).all()
+        or not np.isfinite(target).all()
+    ):
+        raise ValueError("Source and target must contain finite points")
+    if min_var <= 0 or eps <= 0 or max_iters < 1:
+        raise ValueError("Invalid convergence or variance parameters")
     ndim = source.shape[1]
-    if target.shape[1] != ndim:
-        raise ValueError(
-            f"Source and target don't have same ndim ({ndim} vs {target.shape[1]})"
-        )
     if dim_groups is None:
-        dim_groups = [
-            np.arange(ndim),
-        ]
+        dim_groups = [np.arange(ndim)]
     else:
         dims_flat = np.concatenate(dim_groups)
-        dims_bad = dims_flat[(dims_flat < 0) + (dims_flat >= ndim)]
+        dims_bad = dims_flat[(dims_flat < 0) | (dims_flat >= ndim)]
         if len(dims_bad):
             raise ValueError(f"Invalid dimensions in dim_groups: {dims_bad}")
         dims_uniq, counts = np.unique(dims_flat, return_counts=True)
         repeats = dims_uniq[counts > 1]
         if len(repeats):
             raise ValueError(f"Repeated dimensions in dim_groups: {repeats}")
-        dim_groups = [np.array(dim_group, dtype=int) for dim_group in dim_groups]
+        dim_groups = [np.array(group, dtype=int) for group in dim_groups]
 
-    var = estimate_var(source, target, dim_groups)
-    err = np.inf
-
+    var = np.maximum(
+        np.asarray(estimate_var(source, target, dim_groups), dtype=float), min_var
+    )
     transform = np.eye(ndim)
     shift = np.zeros(ndim)
-
-    transformed = source.copy()
-    P = np.ones((len(source), len(target)))
     for i in range(max_iters):
-        _err, _transform, _shift = err, transform, shift
+        old_transform = transform.copy()
+        old_shift = shift.copy()
+        old_var = var.copy()
         transformed = apply_transform(source, transform, shift)
         P = compute_P(transformed, target, var, w)
         transform, shift, var, err = solve_transform(
             source, target, P, dim_groups, var, method
         )
-        callback(target, transformed, i, err)
-
-        if _err - err < eps:
-            if err > _err:
-                transform, shift = _transform, _shift
+        var = np.maximum(var, min_var)
+        callback(target, apply_transform(source, transform, shift), i, err)
+        if (
+            np.linalg.norm(transform - old_transform) < eps
+            and np.linalg.norm(shift - old_shift) < eps
+            and np.linalg.norm(var - old_var) < eps
+        ):
             break
-
+    transformed = apply_transform(source, transform, shift)
+    P = compute_P(transformed, target, var, w)
     return transform, shift, transformed, P
 
 
@@ -323,6 +304,7 @@ def cpd(
     max_iters: int = 500,
     callback: Callback = dummy_callback,
     method: str = "affine",
+    min_var: float = 0.25,
 ) -> tuple[
     NDArray[np.floating],
     NDArray[np.floating],
@@ -330,11 +312,9 @@ def cpd(
     NDArray[np.floating],
 ]:
     """
-    Compute the CPD.
-    This is just a wrapper around joint_cpd that puts everything into one dim_group.
-    See the docstring of joint_cpd for details on the parameters and returns.
+    Compute CPD with all dimensions in one group.
 
-    See https://arxiv.org/abs/0905.2635 for details on the base CPD algorithm.
+    See https://arxiv.org/abs/0905.2635 for the base CPD algorithm.
     """
     return joint_cpd(
         source=source,
@@ -345,4 +325,67 @@ def cpd(
         max_iters=max_iters,
         callback=callback,
         method=method,
+        min_var=min_var,
     )
+
+
+def match_probabilities(
+    P: NDArray[np.floating],
+    min_probability: float = 0.1,
+    min_inlier_probability: float = 0.01,
+) -> tuple[NDArray[np.int_], NDArray[np.int_], NDArray[np.floating]]:
+    """
+    Get one-to-one correspondences from the CPD probability matrix.
+
+    Parameters
+    ----------
+    P : NDArray[np.floating]
+        A (nsrcpoints, ntrgpoints) probability matrix.
+    min_probability : float, default: 0.1
+        Minimum conditional correspondence probability.
+    min_inlier_probability : float, default: 0.01
+        Minimum probability that a target is not an outlier.
+
+    Returns
+    -------
+    src_idx : NDArray[np.int_]
+        Matched source indices.
+    dst_idx : NDArray[np.int_]
+        Matched target indices.
+    probabilities : NDArray[np.floating]
+        Conditional probabilities of accepted matches.
+    """
+    P = np.asarray(P, dtype=float)
+    if P.ndim != 2 or not np.isfinite(P).all() or np.any(P < 0):
+        raise ValueError("P must be a finite, nonnegative 2D array")
+    if not 0 < min_probability < 1 or not 0 <= min_inlier_probability <= 1:
+        raise ValueError("Invalid probability thresholds")
+    n_src, n_dst = P.shape
+    if not n_src or not n_dst:
+        return (
+            np.array([], dtype=int),
+            np.array([], dtype=int),
+            np.array([], dtype=float),
+        )
+
+    inlier_probability = P.sum(axis=0)
+    conditional = np.divide(
+        P,
+        inlier_probability[None, :],
+        out=np.zeros_like(P),
+        where=inlier_probability[None, :] > 1e-15,
+    )
+    allowed = (conditional >= min_probability) * (
+        inlier_probability[None, :] >= min_inlier_probability
+    )
+    unmatched_cost = -np.log(min_probability)
+    cost = np.full((n_src, n_dst + n_src), unmatched_cost)
+    cost[:, :n_dst] = np.where(
+        allowed, -np.log(np.clip(conditional, 1e-300, 1.0)), unmatched_cost + 100
+    )
+    src_idx, dst_idx = linear_sum_assignment(cost)
+    valid = dst_idx < n_dst
+    src_idx, dst_idx = src_idx[valid], dst_idx[valid]
+    valid = allowed[src_idx, dst_idx]
+    src_idx, dst_idx = src_idx[valid], dst_idx[valid]
+    return src_idx, dst_idx, conditional[src_idx, dst_idx]
