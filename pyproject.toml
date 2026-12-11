@@ -8,7 +8,7 @@ version = "1.4.0"
 authors = [{name="Saianeesh Keshav Haridas"}]
 description = "Tools for working with point clouds"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.12"
 keywords = ["point cloud", "affine", "rotations", "mds", "multidimensional scaling", "point set registration", "cpd", "coherent point drift", "mpd", "guassian mixture model"]
 license = {text = "GPLv3"}
 classifiers = [ "Programming Language :: Python" ]
